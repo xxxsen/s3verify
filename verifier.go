@@ -12,10 +12,13 @@ import (
 	"time"
 )
 
+const maxRegionLength = 64
+
 type parsedAuth struct {
 	mode           AuthMode
 	accessKeyID    string
 	scopeDate      string
+	scopeRegion    string
 	signedAt       time.Time
 	expiresAt      time.Time
 	signedHeaders  []string
@@ -34,6 +37,7 @@ type Verifier struct {
 var (
 	errProviderRequired = errors.New("s3verify: credential provider is required")
 	errScopeRequired    = errors.New("s3verify: region and service are required")
+	errScopeConflict    = errors.New("s3verify: region and allow-any-region cannot both be set")
 	errInvalidDuration  = errors.New("s3verify: invalid duration option")
 )
 
@@ -42,7 +46,13 @@ func New(provider CredentialProvider, options Options) (*Verifier, error) {
 	if provider == nil {
 		return nil, errProviderRequired
 	}
-	if options.Region == "" || options.Service == "" {
+	if options.Service == "" {
+		return nil, errScopeRequired
+	}
+	if options.AllowAnyRegion && options.Region != "" {
+		return nil, errScopeConflict
+	}
+	if !options.AllowAnyRegion && options.Region == "" {
 		return nil, errScopeRequired
 	}
 	if options.MaxClockSkew == 0 {
@@ -108,7 +118,7 @@ func (v *Verifier) Verify(ctx context.Context, req *http.Request) (*Result, erro
 	}, "\n")
 	scope := strings.Join([]string{
 		auth.scopeDate,
-		v.options.Region,
+		auth.scopeRegion,
 		v.options.Service,
 		scopeTerminator,
 	}, "/")
@@ -122,7 +132,7 @@ func (v *Verifier) Verify(ctx context.Context, req *http.Request) (*Result, erro
 	key := signingKey(
 		credential.SecretAccessKey,
 		auth.scopeDate,
-		v.options.Region,
+		auth.scopeRegion,
 		v.options.Service,
 	)
 	expected := signatureFor(key, stringToSign)
@@ -182,7 +192,7 @@ func (v *Verifier) parseHeaderAuthentication(
 	if err != nil {
 		return nil, err
 	}
-	accessKey, scopeDate, err := v.parseCredential(fields["Credential"])
+	accessKey, scopeDate, scopeRegion, err := v.parseCredential(fields["Credential"])
 	if err != nil {
 		return nil, err
 	}
@@ -215,6 +225,7 @@ func (v *Verifier) parseHeaderAuthentication(
 		mode:           AuthModeHeader,
 		accessKeyID:    accessKey,
 		scopeDate:      scopeDate,
+		scopeRegion:    scopeRegion,
 		signedAt:       signedAt,
 		signedHeaders:  signedHeaders,
 		signature:      fields["Signature"],
@@ -308,7 +319,7 @@ func (v *Verifier) parseQueryAuthentication(
 	if values["X-Amz-Algorithm"] != signatureAlgorithm {
 		return nil, verifyError(ErrorUnsupportedAlgorithm)
 	}
-	accessKey, scopeDate, err := v.parseCredential(values["X-Amz-Credential"])
+	accessKey, scopeDate, scopeRegion, err := v.parseCredential(values["X-Amz-Credential"])
 	if err != nil {
 		return nil, err
 	}
@@ -332,6 +343,7 @@ func (v *Verifier) parseQueryAuthentication(
 		mode:           AuthModeQuery,
 		accessKeyID:    accessKey,
 		scopeDate:      scopeDate,
+		scopeRegion:    scopeRegion,
 		signedAt:       signedAt,
 		expiresAt:      signedAt.Add(time.Duration(expiresSeconds) * time.Second),
 		signedHeaders:  signedHeaders,
@@ -372,17 +384,39 @@ func authenticationQueryValues(pairs []queryPair) (map[string]string, error) {
 	return values, nil
 }
 
-func (v *Verifier) parseCredential(value string) (string, string, error) {
+func (v *Verifier) parseCredential(value string) (string, string, string, error) {
 	parts := strings.Split(value, "/")
 	if len(parts) != 5 || parts[0] == "" || len(parts[0]) > 256 ||
-		len(parts[1]) != 8 || parts[2] != v.options.Region ||
+		len(parts[1]) != 8 || !v.validCredentialRegion(parts[2]) ||
 		parts[3] != v.options.Service || parts[4] != scopeTerminator {
-		return "", "", verifyError(ErrorMalformedCredential)
+		return "", "", "", verifyError(ErrorMalformedCredential)
 	}
 	if _, err := time.Parse("20060102", parts[1]); err != nil {
-		return "", "", verifyError(ErrorMalformedCredential)
+		return "", "", "", verifyError(ErrorMalformedCredential)
 	}
-	return parts[0], parts[1], nil
+	return parts[0], parts[1], parts[2], nil
+}
+
+func (v *Verifier) validCredentialRegion(region string) bool {
+	if !v.options.AllowAnyRegion {
+		return region == v.options.Region
+	}
+	return isValidRegion(region)
+}
+
+func isValidRegion(region string) bool {
+	if region == "" || len(region) > maxRegionLength {
+		return false
+	}
+	for index := range len(region) {
+		ch := region[index]
+		isLetter := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+		isDigit := ch >= '0' && ch <= '9'
+		if !isLetter && !isDigit && ch != '-' && ch != '_' {
+			return false
+		}
+	}
+	return true
 }
 
 func parseBasicTime(value string) (time.Time, error) {
@@ -465,6 +499,7 @@ func (v *Verifier) resultForRequest(
 	}
 	result := &Result{
 		AccessKeyID:          auth.accessKeyID,
+		Region:               auth.scopeRegion,
 		AuthMode:             auth.mode,
 		PayloadMode:          mode,
 		SignedAt:             auth.signedAt,
