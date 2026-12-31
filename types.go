@@ -57,13 +57,17 @@ func (f CredentialProviderFunc) LookupCredential(
 	return f(ctx, accessKeyID)
 }
 
-// Options configures a Verifier.
+// Options configures a Verifier. Exactly one of Region or AllowAnyRegion must
+// be configured. When AllowAnyRegion is true, any syntactically valid credential
+// scope region (1-64 ASCII letters, digits, '-' or '_') is accepted and used to
+// derive the SigV4 signing key and scope.
 type Options struct {
-	Region        string
-	Service       string
-	MaxClockSkew  time.Duration
-	MaxPresignTTL time.Duration
-	Now           func() time.Time
+	Region         string
+	AllowAnyRegion bool
+	Service        string
+	MaxClockSkew   time.Duration
+	MaxPresignTTL  time.Duration
+	Now            func() time.Time
 }
 
 // Result describes verified authentication and supplies the only body reader
@@ -71,6 +75,7 @@ type Options struct {
 // EOF. Trailers are populated only after the streaming trailer was verified.
 type Result struct {
 	AccessKeyID          string
+	Region               string
 	AuthMode             AuthMode
 	PayloadMode          PayloadMode
 	SignedAt             time.Time

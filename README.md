@@ -26,7 +26,7 @@ outside this package.
 
 ```go
 verifier, err := s3verify.New(provider, s3verify.Options{
-    Region:        "us-east-1",
+    Region:        "us-east-1", // or set AllowAnyRegion: true with Region: ""
     Service:       "s3",
     MaxClockSkew:  15 * time.Minute,
     MaxPresignTTL: 7 * 24 * time.Hour,
@@ -48,6 +48,11 @@ if _, err := io.Copy(destination, result.Body); err != nil {
 }
 // A successful EOF above completes fixed-hash/chunk/trailer verification.
 ```
+
+Set `AllowAnyRegion: true` (leaving `Region` empty) when an S3-compatible server
+accepts any syntactically valid credential scope region (such as `auto` or `cn`)
+and derives the SigV4 signing key from the request's declared region.
+`Result.Region` reports the verified scope region.
 
 `CredentialProvider` is called for every request. The library deliberately does
 not retain secrets or derived signing keys:

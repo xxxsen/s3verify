@@ -3,6 +3,7 @@ package s3verify
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"io"
 	"net/http"
@@ -84,8 +85,8 @@ func TestOfficialHeaderGetVector(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Verify() error = %v", err)
 	}
-	if result.AuthMode != AuthModeHeader || result.PayloadMode != PayloadModeSigned {
-		t.Fatalf("unexpected modes: %#v", result)
+	if result.AuthMode != AuthModeHeader || result.PayloadMode != PayloadModeSigned || result.Region != "us-east-1" {
+		t.Fatalf("unexpected modes or region: %#v", result)
 	}
 	body, err := io.ReadAll(result.Body)
 	if err != nil {
@@ -156,8 +157,8 @@ func TestOfficialPresignedGetVector(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Verify() error = %v", err)
 	}
-	if result.AuthMode != AuthModeQuery || result.PayloadMode != PayloadModeUnsigned {
-		t.Fatalf("unexpected modes: %#v", result)
+	if result.AuthMode != AuthModeQuery || result.PayloadMode != PayloadModeUnsigned || result.Region != "us-east-1" {
+		t.Fatalf("unexpected modes or region: %#v", result)
 	}
 	if !result.ExpiresAt.Equal(exampleTime.Add(24 * time.Hour)) {
 		t.Fatalf("ExpiresAt = %v", result.ExpiresAt)
@@ -615,6 +616,253 @@ func presignedSDKRequest(
 	return signedRequest
 }
 
+func signedSDKRequestForRegion(t *testing.T, region string, payload []byte) *http.Request {
+	t.Helper()
+	request, err := http.NewRequestWithContext(
+		context.Background(),
+		http.MethodPut,
+		"https://storage.example.test/bucket/object",
+		bytes.NewReader(payload),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payloadHash := sha256Hex(payload)
+	request.Header.Set("X-Amz-Content-Sha256", payloadHash)
+	signer := awsv4.NewSigner(func(options *awsv4.SignerOptions) {
+		options.DisableURIPathEscaping = true
+	})
+	if err = signer.SignHTTP(
+		context.Background(),
+		aws.Credentials{
+			AccessKeyID:     exampleAccessKey,
+			SecretAccessKey: exampleSecretKey,
+		},
+		request,
+		payloadHash,
+		"s3",
+		region,
+		exampleTime,
+	); err != nil {
+		t.Fatal(err)
+	}
+	return request
+}
+
+func presignedSDKRequestForRegion(t *testing.T, region string) *http.Request {
+	t.Helper()
+	request, err := http.NewRequestWithContext(
+		context.Background(),
+		http.MethodGet,
+		"https://storage.example.test/bucket/object?X-Amz-Expires=60",
+		nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer := awsv4.NewSigner(func(options *awsv4.SignerOptions) {
+		options.DisableURIPathEscaping = true
+	})
+	signedURL, signedHeaders, err := signer.PresignHTTP(
+		context.Background(),
+		aws.Credentials{
+			AccessKeyID:     exampleAccessKey,
+			SecretAccessKey: exampleSecretKey,
+		},
+		request,
+		"UNSIGNED-PAYLOAD",
+		"s3",
+		region,
+		exampleTime,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signedRequest, err := http.NewRequestWithContext(
+		context.Background(),
+		http.MethodGet,
+		signedURL,
+		nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signedRequest.Header = signedHeaders
+	return signedRequest
+}
+
+func TestAllowAnyRegionOptionsValidation(t *testing.T) {
+	provider := staticProvider{credential: Credential{
+		AccessKeyID:     exampleAccessKey,
+		SecretAccessKey: exampleSecretKey,
+	}}
+	if _, err := New(provider, Options{Service: "s3"}); !errors.Is(err, errScopeRequired) {
+		t.Fatalf("empty region without AllowAnyRegion: err = %v, want %v", err, errScopeRequired)
+	}
+	if _, err := New(provider, Options{
+		Region:         "us-east-1",
+		AllowAnyRegion: true,
+		Service:        "s3",
+	}); !errors.Is(err, errScopeConflict) {
+		t.Fatalf("region with AllowAnyRegion: err = %v, want %v", err, errScopeConflict)
+	}
+	if _, err := New(provider, Options{AllowAnyRegion: true}); !errors.Is(err, errScopeRequired) {
+		t.Fatalf("missing service with AllowAnyRegion: err = %v, want %v", err, errScopeRequired)
+	}
+	if _, err := New(provider, Options{AllowAnyRegion: true, Service: "s3"}); err != nil {
+		t.Fatalf("valid AllowAnyRegion New() error = %v", err)
+	}
+}
+
+func TestAllowAnyRegionHeaderPresignedAndStreaming(t *testing.T) {
+	provider := staticProvider{credential: Credential{
+		AccessKeyID:     exampleAccessKey,
+		SecretAccessKey: exampleSecretKey,
+	}}
+	anyVerifier, err := New(provider, Options{
+		AllowAnyRegion: true,
+		Service:        "s3",
+		Now:            func() time.Time { return exampleTime },
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	// Header and presigned requests succeed for arbitrary valid regions.
+	for _, region := range []string{"us-east-1", "cn", "auto", "ap-southeast-1", "custom_region_1"} {
+		t.Run("header/"+region, func(t *testing.T) {
+			payload := []byte("payload-for-" + region)
+			req := signedSDKRequestForRegion(t, region, payload)
+			res, verifyErr := anyVerifier.Verify(context.Background(), req)
+			if verifyErr != nil {
+				t.Fatalf("Verify() error = %v", verifyErr)
+			}
+			if res.Region != region {
+				t.Fatalf("Region = %q, want %q", res.Region, region)
+			}
+			got, readErr := io.ReadAll(res.Body)
+			if readErr != nil || !bytes.Equal(got, payload) {
+				t.Fatalf("body = %q, err = %v", got, readErr)
+			}
+		})
+		t.Run("presigned/"+region, func(t *testing.T) {
+			req := presignedSDKRequestForRegion(t, region)
+			res, verifyErr := anyVerifier.Verify(context.Background(), req)
+			if verifyErr != nil {
+				t.Fatalf("Verify() error = %v", verifyErr)
+			}
+			if res.Region != region || res.AuthMode != AuthModeQuery {
+				t.Fatalf("unexpected result: %#v", res)
+			}
+		})
+	}
+
+	// Streaming signed payload binds chunk signatures to the request's region ("auto").
+	t.Run("streaming/auto", func(t *testing.T) {
+		const region = "auto"
+		payload := []byte("hello streaming auto region")
+		scopeDate := exampleTime.Format("20060102")
+		timestamp := exampleTime.Format("20060102T150405Z")
+		scope := scopeDate + "/" + region + "/s3/aws4_request"
+		key := signingKey(exampleSecretKey, scopeDate, region, "s3")
+
+		request, reqErr := http.NewRequestWithContext(
+			context.Background(),
+			http.MethodPut,
+			"https://storage.example.test/bucket/stream.bin",
+			nil,
+		)
+		if reqErr != nil {
+			t.Fatal(reqErr)
+		}
+		request.Header.Set("Content-Encoding", "aws-chunked")
+		request.Header.Set("X-Amz-Content-Sha256", "STREAMING-AWS4-HMAC-SHA256-PAYLOAD")
+		request.Header.Set("X-Amz-Decoded-Content-Length", "27")
+		signer := awsv4.NewSigner(func(options *awsv4.SignerOptions) {
+			options.DisableURIPathEscaping = true
+		})
+		if signErr := signer.SignHTTP(
+			context.Background(),
+			aws.Credentials{AccessKeyID: exampleAccessKey, SecretAccessKey: exampleSecretKey},
+			request,
+			"STREAMING-AWS4-HMAC-SHA256-PAYLOAD",
+			"s3",
+			region,
+			exampleTime,
+		); signErr != nil {
+			t.Fatal(signErr)
+		}
+		authHeader := request.Header.Get("Authorization")
+		seedSig := authHeader[strings.LastIndex(authHeader, "Signature=")+len("Signature="):]
+
+		chunk1STS := strings.Join([]string{
+			"AWS4-HMAC-SHA256-PAYLOAD",
+			timestamp,
+			scope,
+			seedSig,
+			emptySHA256,
+			sha256Hex(payload),
+		}, "\n")
+		chunk1Sig := hex.EncodeToString(signatureFor(key, chunk1STS))
+		chunk0STS := strings.Join([]string{
+			"AWS4-HMAC-SHA256-PAYLOAD",
+			timestamp,
+			scope,
+			chunk1Sig,
+			emptySHA256,
+			emptySHA256,
+		}, "\n")
+		chunk0Sig := hex.EncodeToString(signatureFor(key, chunk0STS))
+
+		var encoded bytes.Buffer
+		encoded.WriteString("1b;chunk-signature=" + chunk1Sig + "\r\n")
+		encoded.Write(payload)
+		encoded.WriteString("\r\n0;chunk-signature=" + chunk0Sig + "\r\n\r\n")
+		request.Body = io.NopCloser(&encoded)
+		request.ContentLength = int64(encoded.Len())
+
+		res, verifyErr := anyVerifier.Verify(context.Background(), request)
+		if verifyErr != nil {
+			t.Fatalf("Verify() error = %v", verifyErr)
+		}
+		if res.Region != region || res.PayloadMode != PayloadModeStreamingSigned {
+			t.Fatalf("unexpected streaming result: %#v", res)
+		}
+		got, readErr := io.ReadAll(res.Body)
+		if readErr != nil || !bytes.Equal(got, payload) {
+			t.Fatalf("decoded = %q, err = %v", got, readErr)
+		}
+	})
+
+	// Wrong secret key still fails signature verification under AllowAnyRegion.
+	wrongSecretVerifier, err := New(staticProvider{credential: Credential{
+		AccessKeyID:     exampleAccessKey,
+		SecretAccessKey: "wrong-secret",
+	}}, Options{
+		AllowAnyRegion: true,
+		Service:        "s3",
+		Now:            func() time.Time { return exampleTime },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = wrongSecretVerifier.Verify(context.Background(), signedSDKRequestForRegion(t, "auto", []byte("x")))
+	assertErrorCode(t, err, ErrorSignatureMismatch)
+
+	// Malformed regions are rejected as ErrorMalformedCredential.
+	for _, badRegion := range []string{"", "bad space", "bad*char", strings.Repeat("a", maxRegionLength+1)} {
+		req := signedSDKRequestForRegion(t, "auto", []byte("x"))
+		auth := strings.Replace(req.Header.Get("Authorization"), "/auto/s3/", "/"+badRegion+"/s3/", 1)
+		req.Header.Set("Authorization", auth)
+		_, verifyErr := anyVerifier.Verify(context.Background(), req)
+		assertErrorCode(t, verifyErr, ErrorMalformedCredential)
+	}
+
+	// Fixed-region verifier remains strictly backwards-compatible and rejects other regions.
+	_, err = newExampleVerifier(t).Verify(context.Background(), signedSDKRequestForRegion(t, "auto", []byte("x")))
+	assertErrorCode(t, err, ErrorMalformedCredential)
+}
+
 func verifierAt(t *testing.T, now time.Time, credential Credential) *Verifier {
 	t.Helper()
 	verifier, err := New(staticProvider{credential: credential}, Options{
@@ -667,5 +915,16 @@ func FuzzVerifierDoesNotPanic(f *testing.F) {
 			request.Header.Set("Authorization", authorization)
 		}
 		_, _ = newExampleVerifier(f).Verify(context.Background(), request)
+		anyVerifier, err := New(staticProvider{credential: Credential{
+			AccessKeyID:     exampleAccessKey,
+			SecretAccessKey: exampleSecretKey,
+		}}, Options{
+			AllowAnyRegion: true,
+			Service:        "s3",
+			Now:            func() time.Time { return exampleTime },
+		})
+		if err == nil {
+			_, _ = anyVerifier.Verify(context.Background(), request)
+		}
 	})
 }
